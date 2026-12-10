@@ -1,54 +1,97 @@
 # AGENTS.md
 
-Tool-agnostic guidance for AI coding agents working in this repository. The
-canonical, fuller version lives in [CLAUDE.md](CLAUDE.md); this file mirrors the
-essentials for agents that look for `AGENTS.md`.
+Guidance for AI coding agents working in this repository (`CLAUDE.md` imports
+`@AGENTS.md`).
 
 ## Project
 
-**SwiftFastMarkdown** (v1.3.0) — high-performance, SwiftUI-native Markdown parser and
-renderer (iOS 18+ / macOS 15+). Wraps the vendored md4c C parser
-(CommonMark 0.31 + GFM); renders to `AttributedString` and SwiftUI views; has an
-incremental parser for streaming and an LRU render cache.
+**SwiftFastMarkdown** (v1.3.0) — a high-performance, SwiftUI-native Markdown
+parser and renderer for iOS 18+ / macOS 15+. It wraps the vendored
+[md4c](https://github.com/mity/md4c) C parser (CommonMark 0.31 + GFM) and
+renders to `AttributedString` and SwiftUI views, with incremental parsing for
+streaming (AI chat) and an LRU render cache.
 
 ## Commands
 
 ```bash
 swift build                 # debug build
-swift build -c release      # release build
-swift test                  # full test suite (118 tests — keep green)
-swift run -c release SwiftFastMarkdownBenchmarks   # benchmarks
+swift build -c release      # release build (default optimizations, no unsafe flags)
+swift test                  # full test suite (118 tests — must stay green)
+swift run -c release SwiftFastMarkdownBenchmarks   # performance benchmarks
 ```
 
-## Layout (Parser → IR → Rendering)
+There is no separate lint step; treat compiler warnings as signal.
 
-- `Sources/SwiftFastMarkdown/Parser/` — md4c FFI, incremental parser, entity decoder
-- `Sources/SwiftFastMarkdown/IR/` — zero-copy `ByteRange`-based block/span model
-- `Sources/SwiftFastMarkdown/Rendering/` — AttributedString + SwiftUI renderers
-- `Sources/SwiftFastMarkdown/Highlighting/` — `SyntaxHighlighting`, `HighlightrEngine` (actor), `LRUCache`
-- `Sources/SwiftFastMarkdown/Style/` — `MarkdownStyle`
-- `Sources/CMD4C/` — vendored md4c (upstream; do not hand-edit)
+## Architecture
 
-## Guardrails
+Three layers, one direction of dependency (Parser → IR → Rendering):
 
-- **Treat Markdown as untrusted.** Route any destination→URL conversion through
-  `AttributedStringRenderer.safeLinkURL` (blocks protocol-relative `//host`,
-  whitespace/control-obfuscated schemes, RFC 3986 §4.2 colons, and non-allowlisted schemes).
-- **No `.unsafeFlags`** in `Package.swift` (breaks remote SwiftPM consumption;
-  `-Ounchecked` disables safety checks on untrusted input).
-- **Pointer math** goes through `MD4CParser.pointerRange` (unsigned, bounds-checked);
-  keep `MD4CParser.maxInputByteCount` (256 MiB) and `maxNestingDepth` (64).
-- **Incremental byte-range shifting** lives in `MD4CParser.parseSlice(..., baseOffset:startingOrdinal:scratch:)`
-  with `md4c`-backed top-level block stabilization in `IncrementalState` (do not reintroduce `BlockOffsetter` or a duplicate CommonMark fence/HTML state machine).
-- **Serialize all `IncrementalState` reads and mutations** under its single
-  `NSLock` (no torn reads); rotate `documentID` on every mutating append/finalize.
-- **AttributedString**: preserve the single-pass UTF-8 builder + per-slice UTF-8
-  validation + prebuilt `StylePalette` + POD `RunPatch` pipeline.
-- **Highlighting**: preserve theme/language allowlists, `maxHighlightBytes` cap,
-  `Task.isCancelled` checks, and the bounded `HighlightrPool` (`clearSharedPool()`).
-- **Bug fixes start with a failing test.** Keep `swift test` green.
+```
+Sources/SwiftFastMarkdown/
+├── Parser/        MD4CParser (C FFI), IncrementalParser, EntityDecoder, ParseOptions
+├── IR/            MarkdownBlock, MarkdownSpan, ByteRange, TextContent, BlockID, MarkdownDocument
+├── Rendering/     AttributedStringRenderer, CachedAttributedStringRenderer,
+│                  MarkdownView, StreamingMarkdownView, FastMarkdownText,
+│                  BlockViews/ (per-block SwiftUI views), LiquidGlass/ (iOS 26 glass)
+├── Highlighting/  SyntaxHighlighting protocol, HighlightrEngine (actor), LRUCache
+├── Style/         MarkdownStyle (Hashable, Sendable)
+└── Resources/     HTMLEntities.bin (compact sorted binary table, 28.7 KB), PrivacyInfo.xcprivacy
+
+Sources/CMD4C/     vendored md4c.c / md4c.h (do not edit by hand — it's upstream)
+```
+
+### Public surface
+
+Entry points: `MarkdownParser` (full-document parser, plus
+`SwiftFastMarkdown.parse` static convenience), `IncrementalMarkdownParser`
+(streaming), `MarkdownView` / `FastMarkdownText` / `StreamingMarkdownView` /
+`AsyncStreamMarkdownView` (SwiftUI), `AttributedStringRenderer` /
+`CachedAttributedStringRenderer` (AttributedString), `MarkdownStyle` (theming),
+`SyntaxHighlighting` + `HighlightrEngine` (highlighting).
+
+## Guardrails & key design points
+
+- **Zero-copy IR.** Blocks/spans hold `ByteRange` offsets into the source
+  `Data`; strings are decoded lazily via `TextContent.string(in:)`. Don't
+  materialize strings during parsing.
+- **Treat Markdown as untrusted.** Link destinations are validated by
+  `AttributedStringRenderer.safeLinkURL` (public) — only `http`/`https` (with
+  non-empty host), `mailto`/`tel` (with non-empty body), and clean relative
+  destinations become links. Protocol-relative `//host`,
+  whitespace/control-obfuscated schemes, and RFC 3986 §4.2 first-segment colons
+  are blocked. Route any new destination→URL path through that helper.
+- **No `.unsafeFlags` in `Package.swift`.** SwiftPM refuses to resolve packages
+  that use them as remote dependencies, and `-Ounchecked` disables safety checks
+  on untrusted input. Rely on SwiftPM's default release optimization.
+- **Pointer math** goes through `MD4CParser.pointerRange` (unsigned,
+  bounds-checked — do not reintroduce inline pointer arithmetic). Keep
+  `MD4CParser.maxInputByteCount` (256 MiB) and `MD4CParser.maxNestingDepth` (64)
+  to protect C FFI size bounds and Swift ARC / renderer stack safety.
+- **Incremental byte-range shifting** happens directly in
+  `MD4CParser.parseSlice(..., baseOffset:startingOrdinal:scratch:)` with
+  `md4c`-backed top-level block stabilization in `IncrementalState` (do not
+  reintroduce `BlockOffsetter` or a duplicate CommonMark fence/HTML state
+  machine).
+- **`IncrementalState` is `@unchecked Sendable`** behind a single `NSLock`
+  protecting every read and mutation (no torn reads). Rotate `documentID` on
+  every mutating `append`/`finalize` so downstream caches never serve stale
+  snapshots.
+- **`AttributedString` building.** `AttributedStringRenderer` uses a single-pass
+  UTF-8 byte buffer (`SinglePassBuilder`), a prebuilt `StylePalette` of
+  `AttributeContainer`s, and POD `RunPatch` spans applied monotonically onto a
+  single `AttributedString(fullString, attributes: baseAttributes)`. Keep
+  `safeLinkURL` on all link/wikiLink paths and preserve per-slice UTF-8
+  validation so malformed slices cannot splice across delimiters or misalign
+  patch offsets.
+- **`HighlightrEngine` is an actor** isolating the non-Sendable Highlightr /
+  JavaScriptCore engine behind a bounded LRU `HighlightrPool` (max 4 VMs,
+  clearable via `SyntaxHighlightingFactory.clearSharedPool()`). Preserve
+  theme/language allowlists, `maxHighlightBytes` cap, and `Task.isCancelled`
+  checks.
+- **Tests are the contract.** When fixing a bug, add a failing test first, then
+  fix. Keep `swift test` green before committing.
 
 ## Keep docs in sync
 
 On public-API or behavior changes, update `README.md`, `HOWTO.md`,
-`CHANGELOG.md` (Keep a Changelog + SemVer), `CLAUDE.md`, and this file.
+`CHANGELOG.md` (Keep a Changelog + SemVer), and this file.
